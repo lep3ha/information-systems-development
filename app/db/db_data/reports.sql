@@ -1,106 +1,180 @@
--- Reports schema: sales and purchase reports
+BEGIN;
 
--- Sales reports header
-CREATE TABLE IF NOT EXISTS sales_reports (
-	id SERIAL PRIMARY KEY,
-	month INTEGER NOT NULL CHECK (month >= 1 AND month <= 12),
-	year INTEGER NOT NULL,
-	created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-	created_by UUID
+CREATE TABLE IF NOT EXISTS monthly_workpiece_report (
+    report_year INTEGER NOT NULL,
+    report_month INTEGER NOT NULL CHECK (report_month BETWEEN 1 AND 12),
+    workpiece_id INTEGER NOT NULL,
+    workpiece_name VARCHAR(200) NOT NULL,
+    price NUMERIC(12, 2) NOT NULL,
+    quantity BIGINT NOT NULL,
+    total NUMERIC NOT NULL,
+    PRIMARY KEY (report_year, report_month, workpiece_id, price)
 );
 
--- Sales report rows (one row per order included in the report)
-CREATE TABLE IF NOT EXISTS sales_report_rows (
-	id SERIAL PRIMARY KEY,
-	report_id INTEGER NOT NULL REFERENCES sales_reports(id) ON DELETE CASCADE,
-	order_id INTEGER NOT NULL,
-	user_id UUID,
-	order_date TIMESTAMP WITH TIME ZONE,
-	total_cost DECIMAL(14,2),
-	items JSONB -- aggregated items: [{product_id, quantity, price}, ...]
+CREATE TABLE IF NOT EXISTS monthly_supplier_report (
+    report_year INTEGER NOT NULL,
+    report_month INTEGER NOT NULL CHECK (report_month BETWEEN 1 AND 12),
+    supplier_id INTEGER NOT NULL,
+    supplier_name VARCHAR(100) NOT NULL,
+    delivery_count BIGINT NOT NULL CHECK (delivery_count > 0),
+    quantity BIGINT NOT NULL,
+    total NUMERIC NOT NULL,
+    PRIMARY KEY (report_year, report_month, supplier_id)
 );
 
--- Purchase reports header
-CREATE TABLE IF NOT EXISTS purchase_reports (
-	id SERIAL PRIMARY KEY,
-	month INTEGER NOT NULL CHECK (month >= 1 AND month <= 12),
-	year INTEGER NOT NULL,
-	created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-	created_by UUID
+CREATE TABLE IF NOT EXISTS monthly_material_report (
+    report_year INTEGER NOT NULL,
+    report_month INTEGER NOT NULL CHECK (report_month BETWEEN 1 AND 12),
+    material VARCHAR(100) NOT NULL,
+    quantity BIGINT NOT NULL,
+    weight NUMERIC NOT NULL,
+    total NUMERIC NOT NULL,
+    PRIMARY KEY (report_year, report_month, material)
 );
 
--- Purchase report rows (one row per delivery)
-CREATE TABLE IF NOT EXISTS purchase_report_rows (
-	id SERIAL PRIMARY KEY,
-	report_id INTEGER NOT NULL REFERENCES purchase_reports(id) ON DELETE CASCADE,
-	delivery_id INTEGER NOT NULL,
-	supplier_id INTEGER,
-	delivery_date TIMESTAMP WITH TIME ZONE,
-	total_cost DECIMAL(14,2),
-	items JSONB -- aggregated items for the delivery
-);
-
--- Function to create sales report for given month/year
-CREATE OR REPLACE FUNCTION fn_create_sales_report(p_month INTEGER, p_year INTEGER, p_creator UUID)
-RETURNS INTEGER AS $$
+CREATE OR REPLACE PROCEDURE create_monthly_workpiece_report(
+    IN p_year INTEGER, IN p_month INTEGER, OUT result TEXT
+)
+LANGUAGE plpgsql
+AS $$
 DECLARE
-	new_report_id INTEGER;
+    month_start DATE;
 BEGIN
-	-- Prevent duplicate reports
-	IF EXISTS(SELECT 1 FROM sales_reports WHERE month = p_month AND year = p_year) THEN
-		RAISE EXCEPTION 'Sales report for %/% already exists', p_month, p_year;
-	END IF;
+    IF p_year IS NULL OR p_year NOT BETWEEN 1 AND 9999
+        OR p_month IS NULL OR p_month NOT BETWEEN 1 AND 12 THEN
+        result := 'invalid_period';
+        RETURN;
+    END IF;
+    month_start := make_date(p_year, p_month, 1);
+    IF month_start >= date_trunc('month', CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow') THEN
+        result := 'invalid_period';
+        RETURN;
+    END IF;
 
-	INSERT INTO sales_reports (month, year, created_by)
-	VALUES (p_month, p_year, p_creator)
-	RETURNING id INTO new_report_id;
+    LOCK TABLE monthly_workpiece_report IN SHARE ROW EXCLUSIVE MODE;
+    IF EXISTS (
+        SELECT 1 FROM monthly_workpiece_report
+        WHERE report_year = p_year AND report_month = p_month
+    ) THEN
+        result := 'exists';
+        RETURN;
+    END IF;
 
-	-- Aggregate orders for the given month/year and insert rows
-	INSERT INTO sales_report_rows (report_id, order_id, user_id, order_date, total_cost, items)
-	SELECT
-		new_report_id,
-		o.id AS order_id,
-		o.user_id,
-		o.order_date,
-		SUM(oi.quantity * oi.price_per_unit) AS total_cost,
-		jsonb_agg(jsonb_build_object('product_id', oi.product_id, 'quantity', oi.quantity, 'price', oi.price_per_unit) ORDER BY oi.id) AS items
-	FROM orders o
-	JOIN order_items oi ON oi.order_id = o.id
-	WHERE EXTRACT(MONTH FROM o.order_date) = p_month AND EXTRACT(YEAR FROM o.order_date) = p_year
-	GROUP BY o.id, o.user_id, o.order_date;
+    INSERT INTO monthly_workpiece_report (
+        report_year, report_month, workpiece_id, workpiece_name, price, quantity, total
+    )
+    SELECT p_year, p_month, w.id, w.name, item.price,
+           SUM(item.quantity), SUM(item.price * item.quantity)
+    FROM invoice AS i
+    JOIN invoice_item AS item ON item.invoice_id = i.id
+    JOIN workpiece AS w ON w.id = item.workpiece_id
+    WHERE i.delivered_at >= (month_start::timestamp AT TIME ZONE 'Europe/Moscow')
+      AND i.delivered_at < ((month_start + INTERVAL '1 month') AT TIME ZONE 'Europe/Moscow')
+    GROUP BY w.id, w.name, item.price;
 
-	RETURN new_report_id;
+    IF FOUND THEN
+        result := 'created';
+    ELSE
+        result := 'no_data';
+    END IF;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
--- Function to create purchase report for given month/year
-CREATE OR REPLACE FUNCTION fn_create_purchase_report(p_month INTEGER, p_year INTEGER, p_creator UUID)
-RETURNS INTEGER AS $$
+CREATE OR REPLACE PROCEDURE create_monthly_supplier_report(
+    IN p_year INTEGER, IN p_month INTEGER, OUT result TEXT
+)
+LANGUAGE plpgsql
+AS $$
 DECLARE
-	new_report_id INTEGER;
+    month_start DATE;
 BEGIN
-	IF EXISTS(SELECT 1 FROM purchase_reports WHERE month = p_month AND year = p_year) THEN
-		RAISE EXCEPTION 'Purchase report for %/% already exists', p_month, p_year;
-	END IF;
+    IF p_year IS NULL OR p_year NOT BETWEEN 1 AND 9999
+        OR p_month IS NULL OR p_month NOT BETWEEN 1 AND 12 THEN
+        result := 'invalid_period';
+        RETURN;
+    END IF;
+    month_start := make_date(p_year, p_month, 1);
+    IF month_start >= date_trunc('month', CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow') THEN
+        result := 'invalid_period';
+        RETURN;
+    END IF;
 
-	INSERT INTO purchase_reports (month, year, created_by)
-	VALUES (p_month, p_year, p_creator)
-	RETURNING id INTO new_report_id;
+    LOCK TABLE monthly_supplier_report IN SHARE ROW EXCLUSIVE MODE;
+    IF EXISTS (
+        SELECT 1 FROM monthly_supplier_report
+        WHERE report_year = p_year AND report_month = p_month
+    ) THEN
+        result := 'exists';
+        RETURN;
+    END IF;
 
-	INSERT INTO purchase_report_rows (report_id, delivery_id, supplier_id, delivery_date, total_cost, items)
-	SELECT
-		new_report_id,
-		d.id AS delivery_id,
-		d.supplier_id,
-		d.delivered_at AS delivery_date,
-		SUM(di.price * di.quantity) AS total_cost,
-		jsonb_agg(jsonb_build_object('product_id', di.product_id, 'quantity', di.quantity, 'price', di.price) ORDER BY di.id) AS items
-	FROM delivery d
-	JOIN delivery_item di ON di.delivery_id = d.id
-	WHERE EXTRACT(MONTH FROM d.delivered_at) = p_month AND EXTRACT(YEAR FROM d.delivered_at) = p_year
-	GROUP BY d.id, d.supplier_id, d.delivered_at;
+    INSERT INTO monthly_supplier_report (
+        report_year, report_month, supplier_id, supplier_name,
+        delivery_count, quantity, total
+    )
+    SELECT p_year, p_month, s.id, s.company_name, COUNT(DISTINCT i.id),
+           SUM(item.quantity), SUM(item.price * item.quantity)
+    FROM invoice AS i
+    JOIN invoice_item AS item ON item.invoice_id = i.id
+    JOIN supplier AS s ON s.id = i.supplier_id
+    WHERE i.delivered_at >= (month_start::timestamp AT TIME ZONE 'Europe/Moscow')
+      AND i.delivered_at < ((month_start + INTERVAL '1 month') AT TIME ZONE 'Europe/Moscow')
+    GROUP BY s.id, s.company_name;
 
-	RETURN new_report_id;
+    IF FOUND THEN
+        result := 'created';
+    ELSE
+        result := 'no_data';
+    END IF;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
+CREATE OR REPLACE PROCEDURE create_monthly_material_report(
+    IN p_year INTEGER, IN p_month INTEGER, OUT result TEXT
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    month_start DATE;
+BEGIN
+    IF p_year IS NULL OR p_year NOT BETWEEN 1 AND 9999
+        OR p_month IS NULL OR p_month NOT BETWEEN 1 AND 12 THEN
+        result := 'invalid_period';
+        RETURN;
+    END IF;
+    month_start := make_date(p_year, p_month, 1);
+    IF month_start >= date_trunc('month', CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow') THEN
+        result := 'invalid_period';
+        RETURN;
+    END IF;
+
+    LOCK TABLE monthly_material_report IN SHARE ROW EXCLUSIVE MODE;
+    IF EXISTS (
+        SELECT 1 FROM monthly_material_report
+        WHERE report_year = p_year AND report_month = p_month
+    ) THEN
+        result := 'exists';
+        RETURN;
+    END IF;
+
+    INSERT INTO monthly_material_report (
+        report_year, report_month, material, quantity, weight, total
+    )
+    SELECT p_year, p_month, w.material, SUM(item.quantity),
+           SUM(w.weight * item.quantity), SUM(item.price * item.quantity)
+    FROM invoice AS i
+    JOIN invoice_item AS item ON item.invoice_id = i.id
+    JOIN workpiece AS w ON w.id = item.workpiece_id
+    WHERE i.delivered_at >= (month_start::timestamp AT TIME ZONE 'Europe/Moscow')
+      AND i.delivered_at < ((month_start + INTERVAL '1 month') AT TIME ZONE 'Europe/Moscow')
+    GROUP BY w.material;
+
+    IF FOUND THEN
+        result := 'created';
+    ELSE
+        result := 'no_data';
+    END IF;
+END;
+$$;
+
+COMMIT;

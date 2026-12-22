@@ -1,77 +1,50 @@
-# Магазин — локальная разработка
-Лабораторные работы по дисциплине "Разработка Информационных Систем"
+# Поставка заготовок — лабораторные работы по дисциплине «Разработка информационных систем»
 
-Короткая инструкция по запуску проекта локально и через Docker.
+Приложение на Flask с локальной PostgreSQL. Зависимости перечислены в `requirements.txt`.
 
-Требования
-- Python 3.11
-- PostgreSQL (локально или в Docker)
+- [Вариант 4: текст фотографии](docs/course/variant-4.md).
+- [Лабораторная работа № 4: создание и просмотр ежемесячных отчётов](docs/course/lab4/report.md).
+- [Лабораторная работа № 3: приёмка поставок, сценарии и проверки](docs/course/lab3/report.md).
+- [Отчёт лабораторной работы № 2: авторизация, запуск и проверки](docs/course/lab2/report.md).
+- [Отчёт лабораторной работы № 1, исходный вариант «Супермаркет»](docs/course/lab1/report.md).
 
-Переменные окружения
-Проект ожидает переменные для подключения к PostgreSQL:
+Для варианта 4 используется новая локальная база PostgreSQL `workpieces`. Схема первой лабораторной «Супермаркет» с новой схемой несовместима. Создать отдельную БД и выполнить скрипты:
 
-- `POSTGRES_HOST` — хост БД
-- `POSTGRES_PORT` — порт (обычно 5432 или 5440)
-- `POSTGRES_DB` — имя базы данных (например, `market`)
-- `POSTGRES_USER` — пользователь БД
-- `POSTGRES_PASSWORD` — пароль
-
-Файл `app/db/.env` содержит пример значений (в репозитории). Не храните секреты в публичных репозиториях.
-
-Локальный запуск (без Docker)
-1. Создайте виртуальное окружение и активируйте его:
-
-```bash
-python -m venv venv
-source venv/bin/activate
+```sh
+createdb -U postgres workpieces
+psql -U postgres -d workpieces -v ON_ERROR_STOP=1 -f app/db/db_data/tables.sql
+psql -U postgres -d workpieces -v ON_ERROR_STOP=1 -f app/db/db_data/input_data.sql
+psql -U postgres -d workpieces -v ON_ERROR_STOP=1 -f app/db/db_data/auth.sql
+psql -U postgres -d workpieces -v ON_ERROR_STOP=1 -f app/db/db_data/reports.sql
 ```
 
-2. Установите зависимости:
+Параметры подключения разместить в `app/data/db_config.json` по примеру `app/data/db_config.example.json`, указав своего пользователя PostgreSQL и пароль. Скрипты `tables.sql` и `input_data.sql` выполняются один раз для пустой БД. Скрипты `auth.sql` и `reports.sql` допускают повторный запуск. Чтобы подключить отчёты к существующей базе ЛР‑3, достаточно выполнить команду для `reports.sql`.
 
-```bash
-pip install -r requirements.txt
+Схема содержит типы заготовок, заготовки (вес в кг и материал), остатки отдельно по каждой цене, поставщиков с датой договора, накладные с общей суммой и строки накладных. Поставки относятся к 2026 году; даты договоров сохранены в 2020 году. Остатки и даты их обновления при заполнении рассчитаны по строкам накладных. Процедура и триггер из индивидуального задания пока не реализованы. В ЛР‑3 приёмка обновляет остатки обычными SQL-запросами в одной транзакции с накладной и её строками.
+
+Доступны три запроса: заготовки выбранного типа, поставщики выбранного города, накладные поставщика за период. Например: тип `1`, город `Москва`, поставщик `1` за `2026-03-01` — `2026-03-31`. В выдаче заготовок одна заготовка отображается отдельно для каждой цены.
+
+Учебная учётная запись: логин `admin`, пароль `admin`.
+
+```sh
+python -m flask --app app.main_menu run
 ```
 
-3. Экспортируйте переменные окружения (пример):
-
-```bash
-export POSTGRES_HOST=localhost
-export POSTGRES_PORT=5440
-export POSTGRES_DB=market
-export POSTGRES_USER=postgres
-export POSTGRES_PASSWORD=968489
+```sh
+python -m unittest discover -v
 ```
 
-4. Инициализируйте схему и тестовые данные (psql должен быть доступен):
+Для интеграционных тестов задать `LAB1_TEST_DB_CONFIG` — путь к JSON-конфигурации доступной PostgreSQL. Тесты создают и удаляют собственную временную схему.
 
-```bash
-psql "host=$POSTGRES_HOST port=$POSTGRES_PORT dbname=$POSTGRES_DB user=$POSTGRES_USER" -f app/db/db_data/tables.sql
-psql "host=$POSTGRES_HOST port=$POSTGRES_PORT dbname=$POSTGRES_DB user=$POSTGRES_USER" -f app/db/db_data/triggers.sql
-psql "host=$POSTGRES_HOST port=$POSTGRES_PORT dbname=$POSTGRES_DB user=$POSTGRES_USER" -f app/db/db_data/input_data.sql
-psql "host=$POSTGRES_HOST port=$POSTGRES_PORT dbname=$POSTGRES_DB user=$POSTGRES_USER" -f app/db/db_data/reports.sql
+Учебная учётная запись кладовщика: `storekeeper` / `storekeeper`. Доступны главное меню, приёмка поставок и выход; доступ к запросам запрещён.
+
+Приёмка поставок доступна администратору и кладовщику. Выберите поставщика, дату, добавьте заготовки с ценой и количеством, затем нажмите «Принять поставку». Черновик хранится в сессии. Каждое добавление создаёт отдельную строку; дата остатка заменяется датой принимаемой поставки.
+
+Раздел «Работа с отчётами» доступен администратору. Выберите один из трёх типов отчёта и укажите год и месяц, например март 2026 года. Нажмите «Создать», чтобы сохранить отчёт за завершённый месяц, или «Просмотреть», чтобы открыть сохранённый результат. Отчёт по поставкам показывает одну строку на поставщика за указанный месяц. Показатели включают число накладных, количество заготовок и общую стоимость.
+
+Для существующего локального Docker-окружения:
+
+```sh
+docker compose up -d --build web
+docker compose exec -e LAB1_TEST_DB_CONFIG=/app/app/data/db_config.json web python -m unittest discover -v
 ```
-
-5. Запустите приложение:
-
-```bash
-python run.py
-```
-
-Запуск через Docker
-
-Если вы запускаете Postgres отдельно (на хосте) — `docker-compose.yml` настроен так, чтобы брать `POSTGRES_*` из `app/db/.env` и использовать `host.docker.internal` для доступа к хосту из контейнера на macOS.
-
-Запуск веб-контейнера:
-
-```bash
-docker compose up --build
-```
-
-Если хотите, чтобы БД запускалась в том же `docker-compose`, можно добавить сервис `db` в `docker-compose.yml` (я могу сделать это по запросу).
-
-Тестирование и отладка
-- Логи web через `docker compose logs -f web` или `python run.py` в виртуальном окружении.
-- В .vscode/settings.json лежат настройки подключения к БД для удобства.
-
-Контакты и правки
-Если нужно — добавлю сервис `db` в compose, или помогу запустить миграции и проверить работу триггеров.
